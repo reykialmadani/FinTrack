@@ -1,0 +1,179 @@
+// Skema database FinTrack — PRD v1.3 Fase 1 (termasuk tags, debts, goals tanpa UI, PRD §6 Fase 1 #9).
+// Nominal uang = BigInt Rupiah utuh (PRD §5 — dilarang float).
+// Saldo kantong TIDAK disimpan — dihitung dari initial_balance + Σ transaksi (TECH.md #7).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum CategoryType {
+  INCOME
+  EXPENSE
+
+  @@map("category_type")
+}
+
+// ADJUSTMENT (§4.13) dan DEBT (§3.5) memengaruhi saldo kantong tetapi
+// DIKECUALIKAN dari perhitungan income/expense di laporan & analytics.
+enum TransactionKind {
+  INCOME
+  EXPENSE
+  TRANSFER
+  ADJUSTMENT
+  DEBT
+
+  @@map("transaction_kind")
+}
+
+enum DebtDirection {
+  DEBT
+  RECEIVABLE
+
+  @@map("debt_direction")
+}
+
+enum GoalStatus {
+  ACTIVE
+  ACHIEVED
+  ARCHIVED
+
+  @@map("goal_status")
+}
+
+model Wallet {
+  id             String    @id @default(uuid()) @db.Uuid
+  name           String
+  initialBalance BigInt    @map("initial_balance")
+  archivedAt     DateTime? @map("archived_at") @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  transactions Transaction[] @relation("wallet_transactions")
+  transfersIn  Transaction[] @relation("transfer_destination")
+  goalLinks    GoalWallet[]
+  debts        Debt[]
+
+  @@map("wallets")
+}
+
+model Category {
+  id        String       @id @default(uuid()) @db.Uuid
+  name      String
+  type      CategoryType
+  // Kategori sistem (Biaya Admin, Penyesuaian Saldo, Bunga Hutang/Piutang) tidak bisa dihapus (§3.3).
+  isSystem  Boolean      @default(false) @map("is_system")
+  // Kunci stabil untuk mencari kategori sistem dari kode, mis. "admin_fee".
+  systemKey String?      @unique @map("system_key")
+  isActive  Boolean      @default(true) @map("is_active")
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  transactions Transaction[]
+
+  @@map("categories")
+}
+
+model Transaction {
+  id   String          @id @default(uuid()) @db.Uuid
+  kind TransactionKind
+  // Rupiah utuh. INCOME/EXPENSE/TRANSFER selalu positif.
+  // ADJUSTMENT dan DEBT bertanda: positif = uang masuk ke kantong, negatif = keluar.
+  amount BigInt
+  date   DateTime @db.Date
+  // Kantong utama: sumber untuk EXPENSE/TRANSFER, tujuan untuk INCOME.
+  walletId   String  @map("wallet_id") @db.Uuid
+  // Hanya untuk TRANSFER: kantong tujuan.
+  toWalletId String? @map("to_wallet_id") @db.Uuid
+  categoryId String? @map("category_id") @db.Uuid
+  note       String?
+  // Terisi bila transaksi adalah mutasi pokok/bunga hutang-piutang (§4.12).
+  debtId String? @map("debt_id") @db.Uuid
+  // Expense "Biaya Admin" yang lahir dari sebuah transfer menunjuk transfernya (§4.4).
+  linkedTransferId String? @map("linked_transfer_id") @db.Uuid
+  // Soft delete (§4.6) — query baca selalu memfilter deleted_at IS NULL.
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  wallet         Wallet        @relation("wallet_transactions", fields: [walletId], references: [id])
+  toWallet       Wallet?       @relation("transfer_destination", fields: [toWalletId], references: [id])
+  category       Category?     @relation(fields: [categoryId], references: [id])
+  debt           Debt?         @relation(fields: [debtId], references: [id])
+  linkedTransfer Transaction?  @relation("transfer_admin_fee", fields: [linkedTransferId], references: [id])
+  adminFees      Transaction[] @relation("transfer_admin_fee")
+  tags           TransactionTag[]
+
+  @@index([date, kind])
+  @@index([walletId, deletedAt])
+  @@index([categoryId, deletedAt])
+  @@index([deletedAt])
+  @@map("transactions")
+}
+
+model Tag {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @unique
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  transactions TransactionTag[]
+
+  @@map("tags")
+}
+
+model TransactionTag {
+  transactionId String @map("transaction_id") @db.Uuid
+  tagId         String @map("tag_id") @db.Uuid
+
+  transaction Transaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  tag         Tag         @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([transactionId, tagId])
+  @@map("transaction_tags")
+}
+
+model Debt {
+  id        String        @id @default(uuid()) @db.Uuid
+  direction DebtDirection
+  partyName String        @map("party_name")
+  principal BigInt
+  startDate DateTime      @map("start_date") @db.Date
+  dueDate   DateTime?     @map("due_date") @db.Date
+  walletId  String        @map("wallet_id") @db.Uuid
+  note      String?
+  deletedAt DateTime?     @map("deleted_at") @db.Timestamptz(6)
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  wallet       Wallet        @relation(fields: [walletId], references: [id])
+  // Status Lunas DITURUNKAN dari pokok − Σ pembayaran, bukan kolom manual (§4.12).
+  transactions Transaction[]
+
+  @@index([direction, dueDate])
+  @@map("debts")
+}
+
+model Goal {
+  id           String     @id @default(uuid()) @db.Uuid
+  name         String
+  targetAmount BigInt     @map("target_amount")
+  dueDate      DateTime?  @map("due_date") @db.Date
+  status       GoalStatus @default(ACTIVE)
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  wallets GoalWallet[]
+
+  @@map("goals")
+}
+
+model GoalWallet {
+  goalId   String @map("goal_id") @db.Uuid
+  walletId String @map("wallet_id") @db.Uuid
+
+  goal   Goal   @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  wallet Wallet @relation(fields: [walletId], references: [id])
+
+  @@id([goalId, walletId])
+  @@map("goal_wallets")
+}
